@@ -12,6 +12,7 @@ import requests
 import telebot
 from telebot import types
 from telethon import TelegramClient
+import websockets
 
 # ==========================================
 # CONFIG (البيانات المثبتة مباشرة)
@@ -30,6 +31,10 @@ DEV_HANDLE = os.getenv("DEV_HANDLE", "@Y7Y2Y")
 
 DATA_SOURCE = os.getenv("DATA_SOURCE", "yfinance").lower()
 TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "")
+
+WS_BRIDGE_HOST = os.getenv("WS_BRIDGE_HOST", "0.0.0.0")
+WS_BRIDGE_PORT = int(os.getenv("WS_BRIDGE_PORT", "8765"))
+WS_BRIDGE_TOKEN = os.getenv("WS_BRIDGE_TOKEN", "rw_9K4mP7xL2vQ8nZ3jT6wB5cH1yF0dG8sR")
 
 SYMBOLS = [
     {"display": "XAUUSDm", "label": "الذهب", "yf": "GC=F", "td": "XAU/USD", "pip_size": 0.1},
@@ -60,6 +65,7 @@ LAST_MSG_FILE = "last_bot_messages.json"
 
 bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, parse_mode="HTML")
 state_lock = threading.Lock()
+mt5_live_ticks = {}
 last_market_snapshot = {
     "updated_at": "لم يتم الفحص بعد",
     "status": "بانتظار الجلسة",
@@ -380,8 +386,18 @@ def handle_callbacks(call: types.CallbackQuery) -> None:
         return
 
     if data == "info_status":
-        snap = dict(last_market_snapshot)
-        prices_lines = [f"- {k}: {v}" for k, v in snap.get("prices", {}).items()]
+        with state_lock:
+            snap = dict(last_market_snapshot)
+            prices = dict(snap.get("prices", {}))
+            ticks = dict(mt5_live_ticks)
+
+        prices_lines = []
+        for k, v in prices.items():
+            if k in ticks:
+                t = ticks[k]
+                prices_lines.append(f"- {k}: {v} (spread: {t['spread']})")
+            else:
+                prices_lines.append(f"- {k}: {v}")
         prices_block = "\n".join(prices_lines) if prices_lines else "- لا توجد أسعار مسجلة بعد"
         text = (
             "حالة السوق والنظام\n"
@@ -396,6 +412,58 @@ def handle_callbacks(call: types.CallbackQuery) -> None:
     if data == "info_terms":
         send_replace_message(chat_id, agreement_text(), reply_markup=agreement_keyboard())
         return
+
+
+# ==========================================
+# طبقة WebSocket Bridge (استقبال لقطات MT5)
+# ==========================================
+async def _ws_handler(websocket):
+    try:
+        async for raw_msg in websocket:
+            payload = json.loads(raw_msg)
+            if payload.get("token") != WS_BRIDGE_TOKEN:
+                await websocket.send(json.dumps({"ok": False, "error": "unauthorized"}))
+                continue
+
+            symbol = str(payload.get("symbol", "")).strip()
+            bid = payload.get("bid")
+            ask = payload.get("ask")
+            if symbol and bid is not None:
+                bid_f = float(bid)
+                ask_f = float(ask) if ask is not None else bid_f
+                with state_lock:
+                    mt5_live_ticks[symbol] = {
+                        "bid": bid_f,
+                        "ask": ask_f,
+                        "spread": round(ask_f - bid_f, 5),
+                        "updated_at": datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    last_market_snapshot["prices"][symbol] = f"{bid_f:.5f}"
+                    last_market_snapshot["updated_at"] = datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M")
+                    last_market_snapshot["status"] = "متصل عبر WebSocket Bridge"
+
+                await websocket.send(json.dumps({"ok": True, "symbol": symbol}))
+    except Exception as e:
+        print(f"[WS_BRIDGE] error: {e}")
+
+
+def start_ws_bridge_thread() -> None:
+    def _runner():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def _serve():
+            try:
+                async with websockets.serve(_ws_handler, WS_BRIDGE_HOST, WS_BRIDGE_PORT):
+                    print(f"[WS_BRIDGE] Listening on ws://{WS_BRIDGE_HOST}:{WS_BRIDGE_PORT}")
+                    await asyncio.Future()
+            except Exception as e:
+                print(f"[WS_BRIDGE] Failed to bind: {e}")
+
+        loop.run_until_complete(_serve())
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
 
 
 # ==========================================
@@ -640,8 +708,10 @@ def market_scanner_loop() -> None:
     while True:
         now_bg = datetime.now(TIMEZONE)
         allowed, reason = is_trading_allowed_baghdad()
-        last_market_snapshot["updated_at"] = now_bg.strftime("%Y-%m-%d %H:%M")
-        last_market_snapshot["status"] = reason
+        with state_lock:
+            last_market_snapshot["updated_at"] = now_bg.strftime("%Y-%m-%d %H:%M")
+            if "WebSocket Bridge" not in last_market_snapshot["status"]:
+                last_market_snapshot["status"] = reason
 
         if not allowed:
             time.sleep(CHECK_INTERVAL_SEC)
@@ -655,7 +725,9 @@ def market_scanner_loop() -> None:
                 if m15_df.empty or len(m15_df) < 3:
                     continue
 
-                last_market_snapshot["prices"][key] = f"{float(m15_df.iloc[-1]['close']):.5f}"
+                with state_lock:
+                    if key not in mt5_live_ticks:
+                        last_market_snapshot["prices"][key] = f"{float(m15_df.iloc[-1]['close']):.5f}"
                 closed_candle_time = m15_df.iloc[-2]["time"].isoformat()
                 if last_candles.get(key) == closed_candle_time:
                     continue
@@ -677,9 +749,10 @@ def market_scanner_loop() -> None:
 
 def main() -> None:
     check_telethon_config()
+    start_ws_bridge_thread()
     scanner = threading.Thread(target=market_scanner_loop, daemon=True)
     scanner.start()
-    print("Bot and MTF scanner running...")
+    print("Bot, WebSocket bridge, and MTF scanner running...")
     bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
 
 
