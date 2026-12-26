@@ -1,0 +1,10 @@
+# Add or update these settings in your existing .env file.
+# This mode collects and settles OTC signal outcomes without placing trades.
+IS_DEMO=1
+AUTO_TRADE_ENABLED=0
+OTC_SHADOW_MODE=1
+MCE_ENABLED=0
+
+# Keep the existing thresholds unchanged for the first data-collection run:
+OTC_MIN_1M_CANDLES=300
+OTC_MIN_5M_CANDLES=60
